@@ -417,7 +417,7 @@ await store.init();
 app.listen(PORT, () => {
   const db = store.data();
   console.log(
-    `IRONWOOD & ASH  →  http://localhost:${PORT}  |  ` +
+    `IRONWOOD & ASH  ->  http://localhost:${PORT}  |  ` +
     `${db.products.length} products, ${db.orders.length} orders  |  ` +
     `payment: ${PAYSTACK_KEY ? "paystack" : "simulated"}`
   );
