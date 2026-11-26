@@ -1,0 +1,17 @@
+{
+  "name": "ironwood-ash",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "IRONWOOD & ASH — market storefront with a real API, live review aggregates and naira pricing",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0"
+  }
+}

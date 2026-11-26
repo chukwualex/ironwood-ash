@@ -1,0 +1,36 @@
+# Render blueprint — IRONWOOD & ASH
+#
+# Point Render at this repo, it reads this file, one click, done.
+#   Dashboard → New → Blueprint → pick the repo → Apply
+#
+# Free plan: the app runs, but the filesystem is ephemeral — orders and new
+# reviews reset when the service redeploys or spins down. To keep them, switch
+# to `plan: starter` and uncomment the disk block at the bottom.
+
+services:
+  - type: web
+    name: ironwood-ash
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Set this in the Render dashboard to switch from simulated checkout to
+      # real Paystack payments. Leave it unset and the store simulates.
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+
+# --- persistence (requires plan: starter or higher) -------------------------
+#    disk:
+#      name: ironwood-data
+#      mountPath: /var/data
+#      sizeGB: 1
+#    envVars:
+#      - key: DATA_DIR
+#        value: /var/data

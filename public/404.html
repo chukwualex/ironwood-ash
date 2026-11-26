@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Off the shelf — IRONWOOD &amp; ASH</title>
+<style>
+  :root{--bg:#0c0e0b;--ink:#ece9e0;--muted:#8f968a;--brass:#c8a15a;--line:#2a3227}
+  html,body{margin:0;height:100%}
+  body{background:radial-gradient(900px 520px at 50% -10%,#1c2418 0%,transparent 60%),var(--bg);
+    color:var(--ink);font:16px/1.6 "Iowan Old Style","Palatino Linotype",Georgia,serif;
+    display:grid;place-items:center;padding:24px;text-align:center}
+  .box{max-width:460px}
+  .mark{width:54px;height:54px;margin:0 auto 22px;border-radius:50%;border:1px solid var(--brass);
+    display:grid;place-items:center;color:var(--brass);font:600 15px/1 "Bahnschrift",system-ui,sans-serif;
+    letter-spacing:.1em;box-shadow:inset 0 0 0 3px #0c0e0b,inset 0 0 0 4px #3a3222;
+    animation:spin 22s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  h1{font:700 30px/1.1 "Bahnschrift",system-ui,sans-serif;text-transform:uppercase;
+    letter-spacing:.02em;margin:0 0 12px}
+  p{color:var(--muted);margin:0 0 26px;font-size:15px}
+  a.btn{display:inline-block;border:1px solid var(--brass);background:var(--brass);color:#12140f;
+    padding:12px 22px;border-radius:4px;text-decoration:none;
+    font:700 12px/1 system-ui,sans-serif;letter-spacing:.14em;text-transform:uppercase;
+    transition:background .2s,transform .15s}
+  a.btn:hover{background:#e6c383;transform:translateY(-1px)}
+  @media(prefers-reduced-motion:reduce){.mark{animation:none}}
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="mark">IA</div>
+    <h1>Nothing on that shelf</h1>
+    <p>That page is not in the catalog. The goods are still where you left them.</p>
+    <a class="btn" href="/">Back to the market</a>
+  </div>
+</body>
+</html>
