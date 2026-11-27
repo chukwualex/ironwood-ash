@@ -133,6 +133,21 @@ function reviewAllowed(ip) {
   return true;
 }
 
+/* naive in-memory throttle: 10 checkout attempts / 10 min / ip.
+   Separate from the review map — a review spammer should not be able to
+   spend a buyer's checkout budget. */
+const checkoutHits = new Map();
+function checkoutAllowed(ip) {
+  const now = Date.now();
+  const win = 10 * 60 * 1000;
+  const arr = (checkoutHits.get(ip) || []).filter((t) => now - t < win);
+  if (arr.length >= 10) { checkoutHits.set(ip, arr); return false; }
+  arr.push(now);
+  checkoutHits.set(ip, arr);
+  if (checkoutHits.size > 5000) checkoutHits.clear();
+  return true;
+}
+
 /* ------------------------------------------------------------------ *
  *  health + meta
  * ------------------------------------------------------------------ */
@@ -255,6 +270,24 @@ app.post("/api/orders", async (req, res) => {
     return res.status(400).json({ error: "Too many distinct items in one order." });
   }
 
+  /* --- checkout throttle ---------------------------------------------
+     A pending order holds stock for 30 minutes, so an unthrottled checkout
+     is an inventory-lockup lever: one script could reserve the catalogue
+     and leave real buyers looking at empty shelves. Two gates — a rate on
+     attempts, and a ceiling on how many live holds one address may have. */
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  if (!checkoutAllowed(ip)) {
+    return res.status(429).json({ error: "Too many checkout attempts. Wait a few minutes and try again." });
+  }
+  const liveHolds = db.orders.filter(
+    (o) => o.ip === ip && o.status === "pending" && o.held === true
+  ).length;
+  if (liveHolds >= 5) {
+    return res.status(429).json({
+      error: "You already have five unpaid orders waiting. Finish one, or let one expire first."
+    });
+  }
+
   /* --- customer --- */
   const c = customer || {};
   const name = isStr(c.name) ? c.name.trim() : "";
@@ -349,6 +382,7 @@ app.post("/api/orders", async (req, res) => {
         deliveryKobo: delivery,
         totalKobo: total,
         customer: { name, email, phone, address, city, state: region },
+        ip,
         cardLast4: number.slice(-4),
         cardBrand: brand,
         paymentMode: realGateway ? "paystack" : "simulated",
@@ -400,10 +434,16 @@ app.post("/api/orders", async (req, res) => {
       });
       payment.authorizationUrl = initialized.authorization_url;
     } catch (err) {
+      /* The buyer never reached the gateway, so the hold has no purpose.
+         Release it now — the expiry sweep only watches pending orders, and a
+         stranded hold would keep stock off the shelf for nothing. */
+      const out = await release(committed.id, "unpaid");
+      if (out.ok) {
+        console.warn(`[checkout] ${committed.id} gateway init failed, hold released`);
+      }
       await store.mutate((db) => {
         const o = db.orders.find((x) => x.id === committed.id);
-        o.status = "unpaid";
-        o.paymentError = String((err && err.message) || err).slice(0, 200);
+        if (o) o.paymentError = String((err && err.message) || err).slice(0, 200);
       });
       return res.status(502).json({
         error: "The payment provider did not answer. Nothing was charged.",
