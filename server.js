@@ -601,3 +601,42 @@ app.listen(PORT, () => {
     `payment: ${PAYSTACK_KEY ? "paystack" : "simulated"}`
   );
 });
+
+/* ------------------------------------------------------------------ *
+ *  reconciliation
+ *
+ *  A webhook is the fast path, but it is not the only one. If the buyer
+ *  closes the tab before the callback fires, or the webhook never got
+ *  configured, the order would sit pending forever. This sweep asks Paystack
+ *  about every pending order older than 45 seconds and settles the ones that
+ *  actually succeeded. Runs on boot and every five minutes.
+ * ------------------------------------------------------------------ */
+
+async function reconcilePending() {
+  if (!PAYSTACK_KEY) return;
+
+  const stale = store
+    .data()
+    .orders.filter((o) => o.status === "pending" && Date.now() - new Date(o.at).getTime() > 45000)
+    .slice(0, 20);
+
+  for (const order of stale) {
+    try {
+      const r = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(order.id)}`, {
+        headers: { Authorization: `Bearer ${PAYSTACK_KEY}` }
+      });
+      const j = await r.json();
+      const d = j && j.data;
+      if (!(j && j.status && d && d.status === "success")) continue;
+
+      const out = await fulfil(order.id, d, "reconcile");
+      if (out.ok) console.log(`[reconcile] ${order.id} ${out.already ? "already settled" : "settled"}`);
+      else console.warn(`[reconcile] ${order.id} not settled: ${out.why}`);
+    } catch (err) {
+      console.warn(`[reconcile] ${order.id} check failed:`, err && err.message);
+    }
+  }
+}
+
+setTimeout(() => { reconcilePending().catch(() => {}); }, 20000).unref();
+setInterval(() => { reconcilePending().catch(() => {}); }, 5 * 60 * 1000).unref();
