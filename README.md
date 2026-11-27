@@ -99,7 +99,9 @@ recorded, stock moves, nothing is charged, and the receipt says so plainly.
 With the key set, the checkout is real:
 
 1. `POST /api/orders` prices the cart, creates the order as `pending`, and
-   **does not touch stock**. Abandoned checkouts never eat inventory.
+   **holds** the stock inside the same write lock that checked it. Two
+   checkouts for the last unit cannot both pass that gate, so nobody is
+   charged for something already gone. The hold lasts 30 minutes.
 2. Paystack `transaction/initialize` is called for the server-computed total.
    The buyer gets `authorizationUrl` and enters their card on Paystack — the
    card never touches this server.
@@ -111,6 +113,11 @@ With the key set, the checkout is real:
    - the reconciliation sweep — every pending order older than 45s is checked
      on boot and every five minutes, so a lost webhook or a closed tab still
      settles.
+4. An unpaid hold is released when it expires: Paystack is asked one last time
+   (a slow success settles instead of being discarded), and only then does the
+   stock go back on the shelf. The order becomes `expired`. If the money lands
+   after the hold lapsed and the stock is gone, the order is flagged
+   `refund_due` rather than left paid and unfulfillable.
 
 Settlement is idempotent: the paid-check lives inside the write lock, so a
 replayed webhook cannot decrement stock twice.

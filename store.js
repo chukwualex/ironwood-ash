@@ -25,7 +25,9 @@ export async function init() {
   await mkdir(DATA_DIR, { recursive: true });
 
   if (await exists(DB_PATH)) {
-    const raw = await readFile(DB_PATH, "utf8");
+    /* Strip a UTF-8 BOM if an editor or a PowerShell write left one behind —
+       JSON.parse rejects it and the service would refuse to boot. */
+    const raw = (await readFile(DB_PATH, "utf8")).replace(/^\uFEFF/, "");
     db = JSON.parse(raw);
     if (!Array.isArray(db.products)) throw new Error("db.json has no products array");
     if (!Array.isArray(db.orders)) db.orders = [];

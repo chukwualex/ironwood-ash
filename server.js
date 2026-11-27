@@ -313,16 +313,18 @@ app.post("/api/orders", async (req, res) => {
   const total = subtotal + delivery;
 
   /* --- commit ---------------------------------------------------------
-     Simulated mode has no money in it, so stock moves now and the order is
-     born "paid".
-     A real gateway is different: stock must not move until the money lands.
-     The order is born "pending" and only a signature-checked webhook (or a
-     verified callback) can promote it. An abandoned checkout therefore never
-     eats inventory. */
+     Stock is held the moment the order is created, inside the same lock that
+     checked it. Two checkouts for the last unit cannot both pass that gate,
+     so a buyer is never charged for something already gone.
+
+     Simulated mode: the hold is permanent and the order is born "paid".
+     Real gateway: the hold expires after 30 minutes if nobody pays, and the
+     reconciliation sweep puts the units back on the shelf. */
 
   const realGateway = Boolean(PAYSTACK_KEY);
   const id = orderId();
   const brand = number.startsWith("4") ? "visa" : number.startsWith("5") ? "mastercard" : "card";
+  const HOLD_MS = 30 * 60 * 1000;
 
   let committed;
   try {
@@ -333,14 +335,15 @@ app.post("/api/orders", async (req, res) => {
           throw Object.assign(new Error("stock changed"), { status: 409, line });
         }
       }
-      if (!realGateway) {
-        for (const line of lines) db.products.find((x) => x.id === line.id).stock -= line.qty;
-      }
+      for (const line of lines) db.products.find((x) => x.id === line.id).stock -= line.qty;
+
       const order = {
         id,
         status: realGateway ? "pending" : "paid",
         at: new Date().toISOString(),
         paidAt: realGateway ? null : new Date().toISOString(),
+        held: realGateway,
+        holdExpiresAt: realGateway ? new Date(Date.now() + HOLD_MS).toISOString() : null,
         items: lines,
         subtotalKobo: subtotal,
         deliveryKobo: delivery,
@@ -420,10 +423,8 @@ app.get("/api/orders/:id", (req, res) => {
 });
 
 /**
- * Promote a pending order to paid and move stock, exactly once.
- * Called from the webhook and from the verified callback. Both can fire for
- * the same reference, so the paid check has to be the first thing inside the
- * write lock, not before it.
+ * Promote a pending order to paid. Stock was already held at creation, so this
+ * only flips the flag — it must never decrement twice.
  *
  * Amount rules, in order of severity:
  *   - no amount at all            -> refuse, we cannot prove anything
@@ -437,6 +438,7 @@ async function fulfil(reference, data, source) {
     const o = db.orders.find((x) => x.id === reference);
     if (!o) return { ok: false, why: "unknown-reference" };
     if (o.status === "paid") return { ok: true, already: true, order: o };
+    if (o.status === "refund_due") return { ok: false, why: "already-flagged-for-refund" };
 
     const charged = Number(data && data.amount);
     const requested = Number(data && data.requested_amount);
@@ -450,18 +452,67 @@ async function fulfil(reference, data, source) {
       return { ok: false, why: `underpaid expected=${o.totalKobo} got=${charged}` };
     }
 
+    const stamp = {
+      chargedKobo: charged,
+      feesKobo: Number.isFinite(fees) ? fees : Math.max(0, charged - o.totalKobo),
+      settledBy: source
+    };
+
+    /* The hold lapsed and the stock went back on the shelf, but the money
+       arrived anyway. Try to take it again; if it is gone, flag the order for
+       a refund rather than leaving a paid order nobody can fulfil. */
+    if (o.status === "expired" || o.status === "unpaid") {
+      const canRetake = o.items.every((line) => {
+        const p = db.products.find((x) => x.id === line.id);
+        return p && p.stock >= line.qty;
+      });
+      if (!canRetake) {
+        Object.assign(o, stamp, { status: "refund_due", refundReason: "paid after the hold lapsed and stock was gone" });
+        return { ok: false, why: "refund-due" };
+      }
+      for (const line of o.items) db.products.find((x) => x.id === line.id).stock -= line.qty;
+      o.held = true;
+    }
+
+    /* Orders created before holds existed still need their stock taken now. */
+    if (o.held !== true) {
+      for (const line of o.items) {
+        const p = db.products.find((x) => x.id === line.id);
+        if (!p || p.stock < line.qty) return { ok: false, why: `out-of-stock ${line.id}` };
+      }
+      for (const line of o.items) db.products.find((x) => x.id === line.id).stock -= line.qty;
+      o.held = true;
+    }
+
+    Object.assign(o, stamp, {
+      status: "paid",
+      paidAt: new Date().toISOString(),
+      holdExpiresAt: null
+    });
+    return { ok: true, order: o };
+  });
+}
+
+/**
+ * Put a held order's stock back on the shelf. Idempotent: only an order that
+ * is still holding can release.
+ */
+async function release(reference, reason) {
+  return store.mutate((db) => {
+    const o = db.orders.find((x) => x.id === reference);
+    if (!o) return { ok: false, why: "unknown-reference" };
+    if (o.status === "paid") return { ok: false, why: "already-paid" };
+    if (o.held !== true) {
+      o.status = reason;
+      return { ok: true, already: true, order: o };
+    }
     for (const line of o.items) {
       const p = db.products.find((x) => x.id === line.id);
-      if (!p) return { ok: false, why: `missing-product ${line.id}` };
-      if (p.stock < line.qty) return { ok: false, why: `out-of-stock ${line.id}` };
+      if (p) p.stock += line.qty;
     }
-    for (const line of o.items) db.products.find((x) => x.id === line.id).stock -= line.qty;
-
-    o.status = "paid";
-    o.paidAt = new Date().toISOString();
-    o.chargedKobo = charged;
-    o.feesKobo = Number.isFinite(fees) ? fees : Math.max(0, charged - o.totalKobo);
-    o.settledBy = source;
+    o.held = false;
+    o.holdExpiresAt = null;
+    o.status = reason;
     return { ok: true, order: o };
   });
 }
@@ -638,5 +689,55 @@ async function reconcilePending() {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ *  hold expiry
+ *
+ *  Stock is held when the order is created so nobody can be charged for a
+ *  sold-out item. The other half of that promise: an unpaid hold has to go
+ *  back on the shelf. Ask Paystack one last time first — a slow success
+ *  should settle, not be discarded. A failed lookup keeps the hold and
+ *  retries on the next sweep rather than guessing.
+ * ------------------------------------------------------------------ */
+
+async function releaseExpiredHolds() {
+  if (!PAYSTACK_KEY) return;
+
+  const expired = store
+    .data()
+    .orders.filter(
+      (o) =>
+        o.status === "pending" &&
+        o.held === true &&
+        o.holdExpiresAt &&
+        Date.parse(o.holdExpiresAt) < Date.now()
+    )
+    .slice(0, 20);
+
+  for (const order of expired) {
+    try {
+      const r = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(order.id)}`, {
+        headers: { Authorization: `Bearer ${PAYSTACK_KEY}` }
+      });
+      const j = await r.json();
+      const d = j && j.data;
+      if (j && j.status && d && d.status === "success") {
+        const out = await fulfil(order.id, d, "reconcile");
+        if (out.ok) console.log(`[hold] ${order.id} paid late, settled`);
+        else console.warn(`[hold] ${order.id} paid late, not settled: ${out.why}`);
+        continue;
+      }
+    } catch (err) {
+      console.warn(`[hold] ${order.id} lookup failed, keeping hold:`, err && err.message);
+      continue;
+    }
+
+    const out = await release(order.id, "expired");
+    if (out.ok) console.log(`[hold] ${order.id} expired, stock released`);
+    else console.warn(`[hold] ${order.id} release failed: ${out.why}`);
+  }
+}
+
 setTimeout(() => { reconcilePending().catch(() => {}); }, 20000).unref();
 setInterval(() => { reconcilePending().catch(() => {}); }, 5 * 60 * 1000).unref();
+setTimeout(() => { releaseExpiredHolds().catch(() => {}); }, 40000).unref();
+setInterval(() => { releaseExpiredHolds().catch(() => {}); }, 5 * 60 * 1000).unref();
