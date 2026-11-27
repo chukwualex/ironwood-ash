@@ -22,7 +22,11 @@ const PAYSTACK_KEY = process.env.PAYSTACK_SECRET_KEY || "";
 const app = express();
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
-app.use(express.json({ limit: "64kb" }));
+app.use(express.json({
+  limit: "64kb",
+  // Paystack signs the raw bytes, not the parsed object. Keep them.
+  verify: (req, res, buf) => { req.rawBody = buf; }
+}));
 
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -66,6 +70,23 @@ function publicProduct(p) {
     img: p.img,
     desc: p.desc,
     rating
+  };
+}
+
+function publicOrder(o) {
+  return {
+    id: o.id,
+    status: o.status,
+    at: o.at,
+    paidAt: o.paidAt || null,
+    items: o.items,
+    subtotalKobo: o.subtotalKobo,
+    deliveryKobo: o.deliveryKobo,
+    totalKobo: o.totalKobo,
+    cardLast4: o.cardLast4,
+    cardBrand: o.cardBrand,
+    paymentMode: o.paymentMode,
+    customer: { name: o.customer.name, email: o.customer.email, city: o.customer.city, state: o.customer.state }
   };
 }
 
@@ -116,11 +137,15 @@ function reviewAllowed(ip) {
 
 app.get("/api/health", (req, res) => {
   const db = store.data();
+  const paid = db.orders.filter((o) => o.status === "paid");
   res.json({
     ok: true,
     service: "ironwood-ash",
     products: db.products.length,
     orders: db.orders.length,
+    pending: db.orders.filter((o) => o.status === "pending").length,
+    paidOrders: paid.length,
+    collectedKobo: paid.reduce((s, o) => s + o.totalKobo, 0),
     payment: PAYSTACK_KEY ? "paystack" : "simulated",
     dataDir: store.paths.DATA_DIR,
     uptimeSeconds: Math.round(process.uptime())
@@ -285,7 +310,18 @@ app.post("/api/orders", async (req, res) => {
   const delivery = subtotal >= FREE_DELIVERY_FROM ? 0 : DELIVERY_KOBO;
   const total = subtotal + delivery;
 
-  /* --- commit: re-check stock inside the write lock, then decrement --- */
+  /* --- commit ---------------------------------------------------------
+     Simulated mode has no money in it, so stock moves now and the order is
+     born "paid".
+     A real gateway is different: stock must not move until the money lands.
+     The order is born "pending" and only a signature-checked webhook (or a
+     verified callback) can promote it. An abandoned checkout therefore never
+     eats inventory. */
+
+  const realGateway = Boolean(PAYSTACK_KEY);
+  const id = orderId();
+  const brand = number.startsWith("4") ? "visa" : number.startsWith("5") ? "mastercard" : "card";
+
   let committed;
   try {
     committed = await store.mutate((db) => {
@@ -295,22 +331,24 @@ app.post("/api/orders", async (req, res) => {
           throw Object.assign(new Error("stock changed"), { status: 409, line });
         }
       }
-      for (const line of lines) {
-        const p = db.products.find((x) => x.id === line.id);
-        p.stock -= line.qty;
+      if (!realGateway) {
+        for (const line of lines) db.products.find((x) => x.id === line.id).stock -= line.qty;
       }
       const order = {
-        id: orderId(),
-        status: "paid",
+        id,
+        status: realGateway ? "pending" : "paid",
         at: new Date().toISOString(),
+        paidAt: realGateway ? null : new Date().toISOString(),
         items: lines,
         subtotalKobo: subtotal,
         deliveryKobo: delivery,
         totalKobo: total,
         customer: { name, email, phone, address, city, state: region },
         cardLast4: number.slice(-4),
-        cardBrand: number.startsWith("4") ? "visa" : number.startsWith("5") ? "mastercard" : "card",
-        paymentMode: PAYSTACK_KEY ? "paystack" : "simulated"
+        cardBrand: brand,
+        paymentMode: realGateway ? "paystack" : "simulated",
+        paystackReference: null,
+        settledBy: realGateway ? null : "simulated"
       };
       db.orders.push(order);
       return order;
@@ -322,9 +360,13 @@ app.post("/api/orders", async (req, res) => {
     throw err;
   }
 
-  /* --- optional real gateway --- */
-  let payment = { mode: "simulated", reference: committed.id };
-  if (PAYSTACK_KEY) {
+  /* --- hand off to the gateway --- */
+  let payment = { mode: "simulated", reference: committed.id, status: committed.status };
+
+  if (realGateway) {
+    payment = { mode: "paystack", reference: committed.id, status: "pending" };
+    let initialized = null;
+
     try {
       const r = await fetch("https://api.paystack.co/transaction/initialize", {
         method: "POST",
@@ -341,45 +383,160 @@ app.post("/api/orders", async (req, res) => {
         })
       });
       const j = await r.json();
-      if (j && j.status && j.data && j.data.authorization_url) {
-        payment = { mode: "paystack", reference: j.data.reference, authorizationUrl: j.data.authorization_url };
+      if (!j || !j.status || !j.data || !j.data.authorization_url) {
+        throw new Error((j && j.message) || `gateway returned ${r.status}`);
       }
-    } catch {
-      /* gateway down: order stands, payment stays simulated */
+      initialized = j.data;
+
+      await store.mutate((db) => {
+        const o = db.orders.find((x) => x.id === committed.id);
+        o.paystackAccessCode = initialized.access_code || null;
+        o.paystackReference = initialized.reference || null;
+      });
+      payment.authorizationUrl = initialized.authorization_url;
+    } catch (err) {
+      await store.mutate((db) => {
+        const o = db.orders.find((x) => x.id === committed.id);
+        o.status = "unpaid";
+        o.paymentError = String((err && err.message) || err).slice(0, 200);
+      });
+      return res.status(502).json({
+        error: "The payment provider did not answer. Nothing was charged.",
+        order: { id: committed.id, totalKobo: total, status: "unpaid" },
+        payment: { mode: "paystack", reference: committed.id, status: "unpaid" }
+      });
     }
   }
 
-  res.status(201).json({
-    order: {
-      id: committed.id,
-      at: committed.at,
-      items: committed.items,
-      subtotalKobo: committed.subtotalKobo,
-      deliveryKobo: committed.deliveryKobo,
-      totalKobo: committed.totalKobo,
-      cardLast4: committed.cardLast4,
-      cardBrand: committed.cardBrand,
-      customer: { name: committed.customer.name, email: committed.customer.email }
-    },
-    payment
-  });
+  res.status(201).json({ order: publicOrder(committed), payment });
 });
 
 app.get("/api/orders/:id", (req, res) => {
-  const db = store.data();
-  const o = db.orders.find((x) => x.id === req.params.id);
+  const o = store.data().orders.find((x) => x.id === req.params.id);
   if (!o) return res.status(404).json({ error: "No such order." });
-  res.json({
-    order: {
-      id: o.id,
-      at: o.at,
-      items: o.items,
-      subtotalKobo: o.subtotalKobo,
-      deliveryKobo: o.deliveryKobo,
-      totalKobo: o.totalKobo,
-      cardLast4: o.cardLast4,
-      customer: { name: o.customer.name, city: o.customer.city, state: o.customer.state }
+  res.json({ order: publicOrder(o) });
+});
+
+/**
+ * Promote a pending order to paid and move stock, exactly once.
+ * Called from the webhook and from the verified callback. Both can fire for
+ * the same reference, so the paid check has to be the first thing inside the
+ * write lock, not before it.
+ */
+async function fulfil(reference, paidKobo, source) {
+  return store.mutate((db) => {
+    const o = db.orders.find((x) => x.id === reference);
+    if (!o) return { ok: false, why: "unknown-reference" };
+    if (o.status === "paid") return { ok: true, already: true, order: o };
+    if (Number.isFinite(paidKobo) && paidKobo !== o.totalKobo) {
+      return { ok: false, why: `amount-mismatch expected=${o.totalKobo} got=${paidKobo}` };
     }
+    for (const line of o.items) {
+      const p = db.products.find((x) => x.id === line.id);
+      if (!p) return { ok: false, why: `missing-product ${line.id}` };
+      if (p.stock < line.qty) return { ok: false, why: `out-of-stock ${line.id}` };
+    }
+    for (const line of o.items) db.products.find((x) => x.id === line.id).stock -= line.qty;
+    o.status = "paid";
+    o.paidAt = new Date().toISOString();
+    o.settledBy = source;
+    return { ok: true, order: o };
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ *  paystack webhook — the only thing that can say "the money arrived"
+ * ------------------------------------------------------------------ */
+
+app.post("/api/paystack/webhook", async (req, res) => {
+  if (!PAYSTACK_KEY) return res.status(503).json({ error: "Payments are not configured." });
+
+  const sent = String(req.get("x-paystack-signature") || "");
+  const expected = crypto.createHmac("sha512", PAYSTACK_KEY).update(req.rawBody || Buffer.alloc(0)).digest("hex");
+  const a = Buffer.from(sent, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    console.warn("[paystack] webhook rejected: bad signature");
+    return res.status(401).json({ error: "Bad signature." });
+  }
+
+  const evt = req.body || {};
+  if (evt.event !== "charge.success") return res.sendStatus(200);
+
+  const ref = evt.data && evt.data.reference;
+  const amount = Number(evt.data && evt.data.amount);
+  if (!isStr(ref)) return res.sendStatus(200);
+
+  const out = await fulfil(ref, amount, "webhook");
+  if (out.ok) {
+    console.log(`[paystack] ${ref} ${out.already ? "already settled" : "settled"} — ${amount} kobo`);
+  } else {
+    console.warn(`[paystack] ${ref} not settled: ${out.why}`);
+  }
+  res.sendStatus(200);
+});
+
+/**
+ * Belt and braces for a slow webhook: ask Paystack directly, using the
+ * server-side secret. Never trust the amount the browser reports.
+ */
+app.get("/api/orders/:id/verify", async (req, res) => {
+  const order = store.data().orders.find((x) => x.id === req.params.id);
+  if (!order) return res.status(404).json({ error: "No such order." });
+  if (order.status === "paid" || !PAYSTACK_KEY) return res.json({ order: publicOrder(order) });
+
+  try {
+    const r = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(order.id)}`, {
+      headers: { Authorization: `Bearer ${PAYSTACK_KEY}` }
+    });
+    const j = await r.json();
+    const d = j && j.data;
+    if (j && j.status && d && d.status === "success") {
+      const out = await fulfil(order.id, Number(d.amount), "verify");
+      if (!out.ok) console.warn(`[paystack] verify ${order.id}: ${out.why}`);
+    }
+  } catch (err) {
+    console.warn("[paystack] verify failed:", err && err.message);
+  }
+
+  const fresh = store.data().orders.find((x) => x.id === req.params.id);
+  res.json({ order: publicOrder(fresh) });
+});
+
+/* ------------------------------------------------------------------ *
+ *  admin — read-only order book. Disabled unless ADMIN_TOKEN is set.
+ * ------------------------------------------------------------------ */
+
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "";
+
+app.get("/api/admin/orders", (req, res) => {
+  if (!ADMIN_TOKEN) return res.status(404).json({ error: "Unknown endpoint." });
+
+  const sent = String(req.get("x-admin-token") || "");
+  const a = Buffer.from(sent, "utf8");
+  const b = Buffer.from(ADMIN_TOKEN, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: "Bad admin token." });
+  }
+
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+  const db = store.data();
+  const orders = [...db.orders]
+    .sort((x, y) => new Date(y.at) - new Date(x.at))
+    .slice(0, limit)
+    .map((o) => ({ ...publicOrder(o), settledBy: o.settledBy || null }));
+
+  const paid = db.orders.filter((o) => o.status === "paid");
+  res.json({
+    totals: {
+      orders: db.orders.length,
+      paid: paid.length,
+      pending: db.orders.filter((o) => o.status === "pending").length,
+      unpaid: db.orders.filter((o) => o.status === "unpaid").length,
+      collectedKobo: paid.reduce((s, o) => s + o.totalKobo, 0),
+      paymentMode: PAYSTACK_KEY ? "paystack" : "simulated"
+    },
+    orders
   });
 });
 

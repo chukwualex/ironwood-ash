@@ -1058,9 +1058,15 @@ function openCheckout() {
 
     try {
       const out = await api("/api/orders", { method: "POST", body: JSON.stringify(payload) });
-      showOrder(out.order, out.payment);
       state.cart = {};
       saveCart(); renderCart();
+
+      if (out.payment && out.payment.authorizationUrl) {
+        showRedirect(out.order, out.payment);
+        return;
+      }
+
+      showOrder(out.order, out.payment);
       await refreshProducts();
     } catch (err) {
       fail(err.message);
@@ -1068,6 +1074,20 @@ function openCheckout() {
       btn.textContent = "Pay";
     }
   }
+}
+
+function showRedirect(order, payment) {
+  modalBox.innerHTML = `
+    <div class="done">
+      <div class="tick" style="border-color:var(--brass);color:var(--brass);animation:none">₦</div>
+      <h2>Taking you to payment</h2>
+      <p>Order <code>${esc(order.id)}</code> is held for you.</p>
+      <p>${naira(order.totalKobo)} · you will enter your card on Paystack, not here.</p>
+      <p style="margin-top:16px"><a class="btn" href="${payment.authorizationUrl}">Pay now</a></p>
+      <p style="margin-top:14px;color:#6d7368;font-size:12px">If nothing happens, use the button above.</p>
+    </div>`;
+  toast(`Order <b>${esc(order.id)}</b> created`);
+  setTimeout(() => { location.href = payment.authorizationUrl; }, 1100);
 }
 
 function showOrder(order, payment) {
@@ -1080,8 +1100,12 @@ function showOrder(order, payment) {
       <p style="margin-top:14px">Order <code>${order.id}</code></p>
       <p>${naira(order.totalKobo)} charged to •••• ${esc(order.cardLast4)}</p>
       <p style="margin-top:10px;color:#6d7368">${order.items.length} line${order.items.length === 1 ? "" : "s"} · ${when}</p>
-      <p style="margin-top:14px;color:#6d7368">${payment.mode === "paystack" ? "Payment authorised via Paystack." : "Ships in 1–2 business days inside Lagos."}</p>
-      ${payment.authorizationUrl ? `<p style="margin-top:12px"><a class="btn" href="${payment.authorizationUrl}" target="_blank" rel="noopener">Complete payment</a></p>` : ""}
+      <p style="margin-top:14px;color:#6d7368">${
+        payment.mode === "simulated"
+          ? "Simulated checkout — no gateway is attached, so nothing was charged."
+          : "Ships in 1–2 business days inside Lagos."
+      }</p>
+      ${payment.authorizationUrl ? `<p style="margin-top:12px"><a class="btn" href="${payment.authorizationUrl}">Complete payment</a></p>` : ""}
       <button class="btn ghost" id="done-close" style="margin-top:20px">Keep shopping</button>
     </div>`;
   $("done-close").addEventListener("click", () => { closeModal(); openCart(false); });
@@ -1136,21 +1160,70 @@ document.addEventListener("click", (e) => {
 (async function boot() {
   try {
     await refreshProducts();
+
     const params = new URLSearchParams(location.search);
     const orderId = params.get("order");
-    if (orderId) {
+    if (!orderId) return;
+
+    history.replaceState({}, "", location.pathname);
+
+    let order = null;
+    try {
+      const out = await api("/api/orders/" + encodeURIComponent(orderId) + "/verify");
+      order = out.order;
+    } catch {
       try {
         const out = await api("/api/orders/" + encodeURIComponent(orderId));
-        const o = out.order;
-        toast(`Order <b>${o.id}</b> · ${naira(o.totalKobo)}`);
+        order = out.order;
       } catch {}
     }
+    if (!order) { toast("That order could not be found"); return; }
+
+    showReceipt(order);
+    if (order.status === "paid") { await refreshProducts(); }
   } catch (err) {
     $("grid").innerHTML = `<div class="empty" style="grid-column:1/-1">
       <h3>Can't reach the shelf</h3><p>${esc(err.message)}</p>
       <p style="margin-top:14px"><button class="btn" onclick="location.reload()">Retry</button></p></div>`;
   }
 })();
+
+function showReceipt(order) {
+  const paid = order.status === "paid";
+  const pending = order.status === "pending";
+  const when = new Date(order.at).toLocaleString("en-NG", { dateStyle: "medium", timeStyle: "short" });
+
+  modalBox.className = "box";
+  modalBox.innerHTML = `
+    <div class="done">
+      <div class="tick" ${paid ? "" : 'style="border-color:var(--brass);color:var(--brass)"'}>${paid ? "✓" : "…"}</div>
+      <h2>${paid ? "Payment received" : pending ? "Waiting for the bank" : "Payment not completed"}</h2>
+      <p>Order <code>${esc(order.id)}</code></p>
+      <p>${naira(order.totalKobo)} · ${esc(order.cardLast4 || "—")}</p>
+      <p style="margin-top:12px;color:#6d7368">${order.items.length} line${order.items.length === 1 ? "" : "s"} · ${when}</p>
+      <p style="margin-top:14px;color:#6d7368">${
+        paid
+          ? "Money is in. Ships in 1–2 business days inside Lagos."
+          : pending
+            ? "Paystack has not confirmed yet. Reload this page in a minute — the order settles the moment their webhook lands."
+            : "Nothing was charged. The order is closed."
+      }</p>
+      ${pending ? `<button class="btn" id="rc-check" style="margin-top:18px">Check again</button>` : ""}
+      <button class="btn ghost" id="rc-close" style="margin-top:18px">Keep shopping</button>
+    </div>`;
+  modal.classList.add("open");
+  document.body.style.overflow = "hidden";
+  $("rc-close").addEventListener("click", closeModal);
+  if (pending) {
+    $("rc-check").addEventListener("click", async () => {
+      try {
+        const out = await api("/api/orders/" + encodeURIComponent(order.id) + "/verify");
+        showReceipt(out.order);
+        if (out.order.status === "paid") await refreshProducts();
+      } catch (err) { toast(esc(err.message)); }
+    });
+  }
+}
 </script>
 </body>
 </html>
