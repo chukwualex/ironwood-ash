@@ -1,5 +1,7 @@
 # IRONWOOD &amp; ASH
 
+**Live:** https://ironwood-ash.onrender.com · **Repo:** https://github.com/chukwualex/ironwood-ash
+
 A real storefront, not a mockup. Express server, JSON-file database with atomic
 writes, live review aggregates, integer-kobo money, Paystack-ready checkout.
 
