@@ -94,18 +94,61 @@ database — a tampered cart cannot change what is charged.
 ## Payment
 
 Without `PAYSTACK_SECRET_KEY` the store runs in **simulated** mode: orders are
-recorded, stock moves, nothing is charged.
+recorded, stock moves, nothing is charged, and the receipt says so plainly.
 
-With the key set, `/api/orders` also calls Paystack's
-`transaction/initialize` for the server-computed total and returns an
-`authorizationUrl` for the buyer to complete payment. If Paystack is unreachable
-the order still stands and the response says `mode: "simulated"` — the failure
-never costs the customer their cart.
+With the key set, the checkout is real:
 
-```powershell
-$env:PAYSTACK_SECRET_KEY = "sk_test_..."
-npm start
+1. `POST /api/orders` prices the cart, creates the order as `pending`, and
+   **does not touch stock**. Abandoned checkouts never eat inventory.
+2. Paystack `transaction/initialize` is called for the server-computed total.
+   The buyer gets `authorizationUrl` and enters their card on Paystack — the
+   card never touches this server.
+3. Three independent paths can settle the order:
+   - `POST /api/paystack/webhook` — HMAC-SHA512 over the raw body against
+     `x-paystack-signature`, `timingSafeEqual`, `charge.success` only.
+   - `GET /api/orders/:id/verify` — the browser's return trip asks Paystack
+     directly. Never trusts the amount the browser reports.
+   - the reconciliation sweep — every pending order older than 45s is checked
+     on boot and every five minutes, so a lost webhook or a closed tab still
+     settles.
+
+Settlement is idempotent: the paid-check lives inside the write lock, so a
+replayed webhook cannot decrement stock twice.
+
+**Amount rules.** Paystack can be configured to pass its fee to the buyer, so
+the charge may exceed the order total. The rules are: no amount → refuse;
+`requested_amount` differs from the order total → refuse (the reference was
+reused); charged less than the total → refuse, never settle short; charged more
+→ accept, record `chargedKobo` and `feesKobo`.
+
+Webhook URL to paste into the Paystack dashboard:
+
 ```
+https://ironwood-ash.onrender.com/api/paystack/webhook
+```
+
+Set the key in the Render dashboard (Environment) or with one call:
+
+```
+PUT https://api.render.com/v1/services/<serviceId>/env-vars
+[{"key":"PAYSTACK_SECRET_KEY","value":"sk_test_..."}]
+```
+
+Test mode: card `4084 0840 8408 4081`, any future expiry, any CVC, PIN `0000`,
+OTP `123456`.
+
+### Reading the order book
+
+Set `ADMIN_TOKEN` to enable a read-only listing. Unset, the endpoint 404s.
+
+```bash
+curl -H "x-admin-token: $ADMIN_TOKEN" \
+  https://ironwood-ash.onrender.com/api/admin/orders
+```
+
+Returns `totals` (orders, paid, pending, unpaid, `collectedKobo`, payment mode)
+and the newest orders with `status`, `totalKobo`, `chargedKobo`, `feesKobo` and
+`settledBy` (`webhook` | `verify` | `reconcile` | `simulated`).
 
 ## Catalog
 
