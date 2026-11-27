@@ -83,6 +83,8 @@ function publicOrder(o) {
     subtotalKobo: o.subtotalKobo,
     deliveryKobo: o.deliveryKobo,
     totalKobo: o.totalKobo,
+    chargedKobo: o.chargedKobo ?? null,
+    feesKobo: o.feesKobo ?? null,
     cardLast4: o.cardLast4,
     cardBrand: o.cardBrand,
     paymentMode: o.paymentMode,
@@ -422,23 +424,43 @@ app.get("/api/orders/:id", (req, res) => {
  * Called from the webhook and from the verified callback. Both can fire for
  * the same reference, so the paid check has to be the first thing inside the
  * write lock, not before it.
+ *
+ * Amount rules, in order of severity:
+ *   - no amount at all            -> refuse, we cannot prove anything
+ *   - requested_amount differs    -> refuse, the reference was reused
+ *   - charged less than the total -> refuse, never settle short
+ *   - charged more than the total -> accept, Paystack passed its fee to the
+ *                                   buyer; the order total is still covered
  */
-async function fulfil(reference, paidKobo, source) {
+async function fulfil(reference, data, source) {
   return store.mutate((db) => {
     const o = db.orders.find((x) => x.id === reference);
     if (!o) return { ok: false, why: "unknown-reference" };
     if (o.status === "paid") return { ok: true, already: true, order: o };
-    if (Number.isFinite(paidKobo) && paidKobo !== o.totalKobo) {
-      return { ok: false, why: `amount-mismatch expected=${o.totalKobo} got=${paidKobo}` };
+
+    const charged = Number(data && data.amount);
+    const requested = Number(data && data.requested_amount);
+    const fees = Number(data && data.fees);
+
+    if (!Number.isFinite(charged)) return { ok: false, why: "no-amount" };
+    if (Number.isFinite(requested) && requested !== o.totalKobo) {
+      return { ok: false, why: `requested-mismatch expected=${o.totalKobo} got=${requested}` };
     }
+    if (charged < o.totalKobo) {
+      return { ok: false, why: `underpaid expected=${o.totalKobo} got=${charged}` };
+    }
+
     for (const line of o.items) {
       const p = db.products.find((x) => x.id === line.id);
       if (!p) return { ok: false, why: `missing-product ${line.id}` };
       if (p.stock < line.qty) return { ok: false, why: `out-of-stock ${line.id}` };
     }
     for (const line of o.items) db.products.find((x) => x.id === line.id).stock -= line.qty;
+
     o.status = "paid";
     o.paidAt = new Date().toISOString();
+    o.chargedKobo = charged;
+    o.feesKobo = Number.isFinite(fees) ? fees : Math.max(0, charged - o.totalKobo);
     o.settledBy = source;
     return { ok: true, order: o };
   });
@@ -463,13 +485,13 @@ app.post("/api/paystack/webhook", async (req, res) => {
   const evt = req.body || {};
   if (evt.event !== "charge.success") return res.sendStatus(200);
 
-  const ref = evt.data && evt.data.reference;
-  const amount = Number(evt.data && evt.data.amount);
+  const data = evt.data || {};
+  const ref = data.reference;
   if (!isStr(ref)) return res.sendStatus(200);
 
-  const out = await fulfil(ref, amount, "webhook");
+  const out = await fulfil(ref, data, "webhook");
   if (out.ok) {
-    console.log(`[paystack] ${ref} ${out.already ? "already settled" : "settled"} — ${amount} kobo`);
+    console.log(`[paystack] ${ref} ${out.already ? "already settled" : "settled"} — charged ${data.amount} kobo`);
   } else {
     console.warn(`[paystack] ${ref} not settled: ${out.why}`);
   }
@@ -492,7 +514,7 @@ app.get("/api/orders/:id/verify", async (req, res) => {
     const j = await r.json();
     const d = j && j.data;
     if (j && j.status && d && d.status === "success") {
-      const out = await fulfil(order.id, Number(d.amount), "verify");
+      const out = await fulfil(order.id, d, "verify");
       if (!out.ok) console.warn(`[paystack] verify ${order.id}: ${out.why}`);
     }
   } catch (err) {

@@ -1200,6 +1200,9 @@ function showReceipt(order) {
       <h2>${paid ? "Payment received" : pending ? "Waiting for the bank" : "Payment not completed"}</h2>
       <p>Order <code>${esc(order.id)}</code></p>
       <p>${naira(order.totalKobo)} · ${esc(order.cardLast4 || "—")}</p>
+      ${order.chargedKobo && order.chargedKobo !== order.totalKobo
+        ? `<p style="color:#6d7368;font-size:13px">Charged ${naira(order.chargedKobo)} — includes ${naira(order.feesKobo || 0)} Paystack fee</p>`
+        : ""}
       <p style="margin-top:12px;color:#6d7368">${order.items.length} line${order.items.length === 1 ? "" : "s"} · ${when}</p>
       <p style="margin-top:14px;color:#6d7368">${
         paid
