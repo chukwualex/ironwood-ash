@@ -63,7 +63,10 @@ at the bottom of `render.yaml` (sets `DATA_DIR=/var/data`).
 
 ### Accounts
 
-Guest checkout works exactly as before — the account layer only adds things.
+An account is required to place an order. `POST /api/orders` answers `401` for
+anyone without a session — an order with nobody attached is an order nobody can
+look up, refund, or answer a question about later. Browsing, search, reviews
+and the cart stay open to everyone; the gate is at the payment step.
 
 - **Passwords** are hashed with `scrypt` (`N=16384, r=8, p=1`, 64-byte key,
   16-byte random salt). The parameters are stored with each hash so they can be
@@ -76,9 +79,10 @@ Guest checkout works exactly as before — the account layer only adds things.
   response time cannot be used to enumerate accounts. Wrong email and wrong
   password return the same 401.
 - **Throttle**: 12 sign-in attempts per 15 minutes per IP.
-- Orders and reviews placed while signed in carry `accountId`, which is what
-  `GET /api/account/orders` filters on. An order created as a guest has
-  `accountId: null` and belongs to nobody.
+- Orders and reviews carry `accountId`, which is what `GET /api/account/orders`
+  filters on. Orders placed before the account layer existed have
+  `accountId: null` and belong to nobody — they are still visible in the admin
+  order book.
 
 ```bash
 curl -c jar -X POST http://localhost:8080/api/auth/register \

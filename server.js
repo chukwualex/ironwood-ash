@@ -490,6 +490,13 @@ app.post("/api/products/:id/reviews", async (req, res) => {
 
 app.post("/api/orders", async (req, res) => {
   const db = store.data();
+
+  /* Purchase requires an account. An order with nobody attached is an order
+     nobody can look up, refund, or ask about later. */
+  if (!req.account) {
+    return res.status(401).json({ error: "Sign in or create an account to place an order." });
+  }
+
   const { items, customer, card } = req.body || {};
 
   if (!Array.isArray(items) || items.length === 0) {
@@ -611,7 +618,7 @@ app.post("/api/orders", async (req, res) => {
         deliveryKobo: delivery,
         totalKobo: total,
         customer: { name, email, phone, address, city, state: region },
-        accountId: req.account ? req.account.id : null,
+        accountId: req.account.id,
         ip,
         cardLast4: number.slice(-4),
         cardBrand: brand,

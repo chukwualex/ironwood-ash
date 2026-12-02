@@ -535,6 +535,7 @@ const state = {
   sort: "feat",
   cart: loadCart(),
   account: null,
+  afterAuth: null,
   open: null
 };
 
@@ -795,13 +796,19 @@ function renderCart() {
 
   const sub = cartSubtotal();
   const ship = deliveryFor(sub);
+  const signedIn = Boolean(state.account);
   footEl.innerHTML = `
     <div class="sub"><span>Subtotal</span><span>${naira(sub)}</span></div>
     <div class="sub"><span>Delivery</span><span>${ship === 0 ? "Free" : naira(ship)}</span></div>
     <div class="sub total"><span>Total</span><b>${naira(sub + ship)}</b></div>
-    <button class="btn" id="checkout">Checkout</button>
-    <p class="note">${ship === 0 ? "Free delivery unlocked." : `${naira(state.meta.freeDeliveryFromKobo - sub)} from free delivery.`}</p>`;
-  $("checkout").addEventListener("click", openCheckout);
+    <button class="btn" id="checkout">${signedIn ? "Checkout" : "Sign in to checkout"}</button>
+    <p class="note">${signedIn
+      ? (ship === 0 ? "Free delivery unlocked." : `${naira(state.meta.freeDeliveryFromKobo - sub)} from free delivery.`)
+      : "An account is needed to place an order — it keeps your delivery details and order history in one place."}</p>`;
+  $("checkout").addEventListener("click", () => {
+    if (state.account) openCheckout();
+    else { state.afterAuth = "checkout"; openAuth("login"); }
+  });
 }
 
 function toast(msg) {
@@ -891,6 +898,8 @@ function paintAccount() {
   acctLabel.textContent = a ? a.name.split(/\s+/)[0] : "Sign in";
   acctBtn.classList.toggle("on", Boolean(a));
   acctBtn.setAttribute("aria-label", a ? `Account — ${a.name}` : "Sign in");
+  /* The cart's button label depends on this, and so does the checkout gate. */
+  if (typeof renderCart === "function" && state.products.length) renderCart();
 }
 
 async function loadAccount() {
@@ -931,7 +940,7 @@ function openAuth(mode = "login") {
       <div class="field"><label for="au-pass">Password</label><input id="au-pass" type="password" autocomplete="current-password" placeholder="At least 8 characters" /></div>
       <div class="err" id="au-err"></div>
       <button class="btn" id="au-go">Sign in</button>
-      <p class="note">Guest checkout still works. An account keeps your orders in one place.</p>
+      <p class="note">An account is needed to place an order. It keeps your delivery details and order history in one place.</p>
     </div>`;
   modal.classList.add("open");
   document.body.style.overflow = "hidden";
@@ -981,7 +990,15 @@ function openAuth(mode = "login") {
       state.account = out.account;
       paintAccount();
       toast(`Signed in as <b>${esc(out.account.name)}</b>`);
-      openAccount();
+
+      const intent = state.afterAuth;
+      state.afterAuth = null;
+      if (intent === "checkout") {
+        openCart(false);
+        openCheckout();
+      } else {
+        openAccount();
+      }
     } catch (err) {
       fail(err.message);
       goBtn.disabled = false;
@@ -1198,6 +1215,10 @@ function ago(iso) {
  *  checkout
  * ================================================================== */
 function openCheckout() {
+  if (!state.account) {
+    state.afterAuth = "checkout";
+    return openAuth("login");
+  }
   const sub = cartSubtotal();
   const ship = deliveryFor(sub);
   const total = sub + ship;
