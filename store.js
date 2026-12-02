@@ -35,6 +35,15 @@ export async function init() {
     db = structuredClone(SEED);
     await persist();
   }
+
+  /* Forward-compatible defaults: a database written by an older build is
+     still valid, it just gains the newer collections empty. */
+  for (const key of Object.keys(SEED)) {
+    if (db[key] === undefined || db[key] === null) db[key] = structuredClone(SEED[key]);
+  }
+  if (!Array.isArray(db.accounts)) db.accounts = [];
+  if (!Array.isArray(db.sessions)) db.sessions = [];
+
   return db;
 }
 

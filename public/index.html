@@ -63,6 +63,47 @@
   .iconbtn:hover{border-color:var(--brass);color:var(--brass-2)}
   .iconbtn:active{transform:scale(.94)}
   .iconbtn svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+
+  /* account button — sits left of the cart, reads as a name when signed in */
+  .acct{display:flex;align-items:center;gap:8px;height:42px;padding:0 14px;border-radius:var(--r);
+    border:1px solid var(--line);background:var(--bg-2);color:var(--ink);cursor:pointer;
+    font:600 12px/1 "Bahnschrift","DIN Alternate",system-ui,sans-serif;letter-spacing:.08em;
+    text-transform:uppercase;transition:border-color .2s,color .2s,transform .15s;max-width:190px}
+  .acct:hover{border-color:var(--brass);color:var(--brass-2)}
+  .acct:active{transform:scale(.96)}
+  .acct svg{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;
+    stroke-linecap:round;stroke-linejoin:round}
+  .acct span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .acct.on{border-color:rgba(200,161,90,.55);color:var(--brass-2)}
+
+  .who{display:flex;align-items:center;gap:12px;padding:16px 22px;border-bottom:1px solid var(--line);
+    background:#11150f}
+  .who .av{width:40px;height:40px;flex:none;border-radius:50%;display:grid;place-items:center;
+    background:rgba(200,161,90,.14);border:1px solid rgba(200,161,90,.4);color:var(--brass-2);
+    font:700 15px/1 "Bahnschrift",system-ui,sans-serif;text-transform:uppercase}
+  .who .id{min-width:0}
+  .who .id b{display:block;font:600 15px/1.3 "Bahnschrift",system-ui,sans-serif;color:var(--ink)}
+  .who .id span{display:block;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis}
+
+  .tabs{display:flex;gap:0;border-bottom:1px solid var(--line);background:#11150f}
+  .tabs button{flex:1;padding:13px 10px;background:transparent;border:0;border-bottom:2px solid transparent;
+    color:var(--muted);cursor:pointer;font:600 11px/1 system-ui,sans-serif;letter-spacing:.14em;
+    text-transform:uppercase;transition:color .2s,border-color .2s}
+  .tabs button[aria-selected="true"]{color:var(--brass-2);border-bottom-color:var(--brass)}
+
+  .orders{display:flex;flex-direction:column;gap:10px}
+  .ord{border:1px solid var(--line);border-radius:var(--r);background:#10140d;padding:12px 14px}
+  .ord .row{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+  .ord .ref{font:600 12px/1 ui-monospace,Consolas,monospace;color:var(--muted);letter-spacing:.04em}
+  .ord .amt{font:700 14px/1 "Bahnschrift",system-ui,sans-serif;color:var(--ink)}
+  .ord .when{font-size:11.5px;color:var(--muted);margin-top:5px}
+  .ord .pill{display:inline-block;margin-top:8px;padding:3px 8px;border-radius:999px;
+    font:700 9.5px/1.6 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase}
+  .pill.paid{background:rgba(127,168,96,.16);color:#a9cf8a;border:1px solid rgba(127,168,96,.4)}
+  .pill.pending{background:rgba(200,161,90,.14);color:var(--brass-2);border:1px solid rgba(200,161,90,.4)}
+  .pill.unpaid,.pill.expired{background:rgba(168,67,47,.16);color:#e09380;border:1px solid rgba(168,67,47,.4)}
+  .pill.refund_due{background:rgba(168,67,47,.22);color:#f0a892;border:1px solid rgba(168,67,47,.55)}
+  .empty{text-align:center;padding:34px 18px;color:var(--muted);font-size:13.5px;line-height:1.7}
   .count{position:absolute;top:-6px;right:-6px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;
     background:var(--brass);color:#12140f;font:700 11px/20px system-ui,sans-serif;text-align:center;
     transform:scale(0);transition:transform .28s cubic-bezier(.2,1.6,.4,1)}
@@ -375,6 +416,10 @@
     </a>
     <nav class="cats" id="cats" aria-label="Categories"></nav>
     <div class="tools">
+      <button class="acct" id="acctBtn" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.4"/><path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"/></svg>
+        <span id="acctLabel">Sign in</span>
+      </button>
       <button class="iconbtn" id="cartBtn" aria-label="Open cart">
         <svg viewBox="0 0 24 24"><path d="M6 6h15l-1.5 9h-12z"/><path d="M6 6L5 3H2"/><circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/></svg>
         <span class="count" id="cartCount">0</span>
@@ -489,6 +534,7 @@ const state = {
   q: "",
   sort: "feat",
   cart: loadCart(),
+  account: null,
   open: null
 };
 
@@ -836,6 +882,177 @@ function closeModal() { modal.classList.remove("open"); document.body.style.over
 modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
 
 /* ================================================================== *
+ *  account — register, sign in, order history
+ * ================================================================== */
+const acctBtn = $("acctBtn"), acctLabel = $("acctLabel");
+
+function paintAccount() {
+  const a = state.account;
+  acctLabel.textContent = a ? a.name.split(/\s+/)[0] : "Sign in";
+  acctBtn.classList.toggle("on", Boolean(a));
+  acctBtn.setAttribute("aria-label", a ? `Account — ${a.name}` : "Sign in");
+}
+
+async function loadAccount() {
+  try {
+    const out = await api("/api/auth/me");
+    state.account = out.account || null;
+  } catch {
+    state.account = null;
+  }
+  paintAccount();
+}
+
+const STATUS_PILL = {
+  paid: ["paid", "Paid"],
+  pending: ["pending", "Awaiting payment"],
+  unpaid: ["unpaid", "Unpaid"],
+  expired: ["expired", "Expired"],
+  refund_due: ["refund_due", "Refund due"]
+};
+
+function openAuth(mode = "login") {
+  if (state.account) return openAccount();
+
+  let m = mode;
+  modalBox.className = "box";
+  modalBox.innerHTML = `
+    <div class="top"><h2 id="au-title">Sign in</h2><button class="x" type="button" id="au-x" aria-label="Close">&times;</button></div>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" id="au-tab-login" aria-selected="true">Sign in</button>
+      <button type="button" role="tab" id="au-tab-reg" aria-selected="false">Create account</button>
+    </div>
+    <div class="pad">
+      <div class="field" id="au-name-wrap" hidden>
+        <label for="au-name">Your name</label>
+        <input id="au-name" autocomplete="name" placeholder="Ada Nwosu" />
+      </div>
+      <div class="field"><label for="au-mail">Email</label><input id="au-mail" type="email" autocomplete="email" placeholder="ada@example.com" /></div>
+      <div class="field"><label for="au-pass">Password</label><input id="au-pass" type="password" autocomplete="current-password" placeholder="At least 8 characters" /></div>
+      <div class="err" id="au-err"></div>
+      <button class="btn" id="au-go">Sign in</button>
+      <p class="note">Guest checkout still works. An account keeps your orders in one place.</p>
+    </div>`;
+  modal.classList.add("open");
+  document.body.style.overflow = "hidden";
+
+  const errBox = $("au-err"), goBtn = $("au-go");
+
+  function setMode(next) {
+    m = next;
+    const reg = next === "register";
+    $("au-tab-login").setAttribute("aria-selected", String(!reg));
+    $("au-tab-reg").setAttribute("aria-selected", String(reg));
+    $("au-title").textContent = reg ? "Create account" : "Sign in";
+    $("au-name-wrap").hidden = !reg;
+    $("au-pass").setAttribute("autocomplete", reg ? "new-password" : "current-password");
+    goBtn.textContent = reg ? "Create account" : "Sign in";
+    errBox.textContent = "";
+    (reg ? $("au-name") : $("au-mail")).focus();
+  }
+
+  function fail(msg) {
+    errBox.textContent = msg;
+    errBox.classList.add("show");
+  }
+
+  $("au-x").addEventListener("click", closeModal);
+  $("au-tab-login").addEventListener("click", () => setMode("login"));
+  $("au-tab-reg").addEventListener("click", () => setMode("register"));
+
+  modalBox.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); submit(); }
+  };
+
+  async function submit() {
+    errBox.classList.remove("show");
+    goBtn.disabled = true;
+    const was = goBtn.textContent;
+    goBtn.textContent = m === "register" ? "Creating…" : "Signing in…";
+
+    const payload = { email: $("au-mail").value.trim(), password: $("au-pass").value };
+    if (m === "register") payload.name = $("au-name").value.trim();
+
+    try {
+      const out = await api(m === "register" ? "/api/auth/register" : "/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      state.account = out.account;
+      paintAccount();
+      toast(`Signed in as <b>${esc(out.account.name)}</b>`);
+      openAccount();
+    } catch (err) {
+      fail(err.message);
+      goBtn.disabled = false;
+      goBtn.textContent = was;
+    }
+  }
+
+  goBtn.addEventListener("click", submit);
+  setMode(mode);
+}
+
+async function openAccount() {
+  const a = state.account;
+  if (!a) return openAuth("login");
+
+  const initial = (a.name.match(/[a-z0-9]/i) || ["?"])[0].toUpperCase();
+  modalBox.className = "box";
+  modalBox.innerHTML = `
+    <div class="top"><h2>Account</h2><button class="x" type="button" id="ac-x" aria-label="Close">&times;</button></div>
+    <div class="who">
+      <div class="av">${esc(initial)}</div>
+      <div class="id"><b>${esc(a.name)}</b><span>${esc(a.email)}</span></div>
+    </div>
+    <div class="pad">
+      <div class="orders" id="ac-orders"><div class="empty">Loading your orders…</div></div>
+      <div class="err" id="ac-err"></div>
+      <button class="btn ghost" id="ac-out" style="margin-top:16px;width:100%">Sign out</button>
+    </div>`;
+  modal.classList.add("open");
+  document.body.style.overflow = "hidden";
+
+  $("ac-x").addEventListener("click", closeModal);
+  $("ac-out").addEventListener("click", async () => {
+    $("ac-out").disabled = true;
+    try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } catch {}
+    state.account = null;
+    paintAccount();
+    closeModal();
+    toast("Signed out");
+  });
+
+  try {
+    const out = await api("/api/account/orders");
+    const list = $("ac-orders");
+    if (!list) return;
+
+    if (!out.orders.length) {
+      list.innerHTML = `<div class="empty">No orders yet.<br>Anything you buy while signed in lands here.</div>`;
+      return;
+    }
+
+    list.innerHTML = out.orders.map((o) => {
+      const units = o.items.reduce((s, l) => s + l.qty, 0);
+      const [cls, label] = STATUS_PILL[o.status] || ["unpaid", o.status];
+      return `<div class="ord">
+        <div class="row"><span class="ref">${esc(o.id)}</span><span class="amt">${naira(o.totalKobo)}</span></div>
+        <div class="when">${ago(o.at)} · ${units} item${units === 1 ? "" : "s"} · ${esc(o.items.map((l) => l.name).join(", "))}</div>
+        <span class="pill ${cls}">${label}</span>
+      </div>`;
+    }).join("");
+  } catch (err) {
+    const list = $("ac-orders");
+    if (list) list.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+acctBtn.addEventListener("click", () => {
+  if (state.account) openAccount(); else openAuth("login");
+});
+
+/* ================================================================== *
  *  product detail + reviews
  * ================================================================== */
 async function openProduct(id) {
@@ -984,14 +1201,17 @@ function openCheckout() {
   const sub = cartSubtotal();
   const ship = deliveryFor(sub);
   const total = sub + ship;
+  const me = state.account;
+  const v = (x) => (x == null ? "" : String(x).replace(/"/g, "&quot;"));
 
   modalBox.className = "box";
   modalBox.innerHTML = `
     <div class="top"><h2>Checkout</h2><button class="x" type="button" id="mx" aria-label="Close">&times;</button></div>
     <div class="pad">
-      <div class="field"><label for="ck-name">Full name</label><input id="ck-name" autocomplete="name" placeholder="Ada Nwosu" /></div>
+      ${me ? `<p class="note" style="text-align:left;margin:0 0 16px">Signed in as <b>${esc(me.name)}</b> — this order goes to your account.</p>` : ""}
+      <div class="field"><label for="ck-name">Full name</label><input id="ck-name" autocomplete="name" placeholder="Ada Nwosu" value="${v(me && me.name)}" /></div>
       <div class="field two">
-        <div class="field"><label for="ck-mail">Email</label><input id="ck-mail" type="email" autocomplete="email" placeholder="ada@example.com" /></div>
+        <div class="field"><label for="ck-mail">Email</label><input id="ck-mail" type="email" autocomplete="email" placeholder="ada@example.com" value="${v(me && me.email)}" /></div>
         <div class="field"><label for="ck-phone">Phone</label><input id="ck-phone" inputmode="tel" autocomplete="tel" placeholder="08012345678" /></div>
       </div>
       <div class="field"><label for="ck-addr">Delivery address</label><input id="ck-addr" autocomplete="street-address" placeholder="14 Adeola Odeku Street" /></div>
@@ -1158,6 +1378,7 @@ document.addEventListener("click", (e) => {
  *  boot
  * ================================================================== */
 (async function boot() {
+  loadAccount();
   try {
     await refreshProducts();
 

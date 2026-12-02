@@ -92,6 +92,220 @@ function publicOrder(o) {
   };
 }
 
+/* ------------------------------------------------------------------ *
+ *  accounts + sessions
+ *
+ *  Passwords are hashed with scrypt from node:crypto — memory-hard, no
+ *  dependency, and the parameters are recorded alongside each hash so they
+ *  can be raised later without invalidating existing accounts.
+ *
+ *  Session tokens are stored as SHA-256 digests. A copy of db.json therefore
+ *  cannot be replayed as a live login.
+ * ------------------------------------------------------------------ */
+
+const SESSION_COOKIE = "ia_session";
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
+
+function hashPassword(password, saltHex) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(
+      password,
+      Buffer.from(saltHex, "hex"),
+      SCRYPT.keylen,
+      { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p, maxmem: 64 * 1024 * 1024 },
+      (err, key) => (err ? reject(err) : resolve(key))
+    );
+  });
+}
+
+function digest(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function readCookie(req, name) {
+  const raw = req.headers.cookie;
+  if (!raw) return "";
+  for (const part of raw.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try { return decodeURIComponent(part.slice(eq + 1).trim()); } catch { return ""; }
+    }
+  }
+  return "";
+}
+
+function setSessionCookie(req, res, token, maxAgeMs) {
+  const bits = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${Math.max(0, Math.floor(maxAgeMs / 1000))}`
+  ];
+  /* Render terminates TLS, so req.secure is true there. Local http dev has no
+     NODE_ENV=production and therefore still gets a usable cookie. */
+  if (req.secure || process.env.NODE_ENV === "production") bits.push("Secure");
+  res.setHeader("Set-Cookie", bits.join("; "));
+}
+
+function publicAccount(a) {
+  if (!a) return null;
+  return { id: a.id, name: a.name, email: a.email, createdAt: a.createdAt };
+}
+
+function sessionAccount(req) {
+  const token = readCookie(req, SESSION_COOKIE);
+  if (!token || token.length > 200) return null;
+  const h = digest(token);
+  const db = store.data();
+  const s = db.sessions.find((x) => x.tokenHash === h);
+  if (!s) return null;
+  if (Date.parse(s.expiresAt) <= Date.now()) return null;
+  return db.accounts.find((x) => x.id === s.accountId) || null;
+}
+
+app.use((req, res, next) => {
+  req.account = sessionAccount(req);
+  next();
+});
+
+async function issueSession(accountId, req) {
+  const token = crypto.randomBytes(32).toString("base64url");
+  const now = Date.now();
+  await store.mutate((db) => {
+    /* Prune on write rather than on a timer — cheap, and it cannot run while
+       the process is asleep. */
+    db.sessions = db.sessions.filter((s) => Date.parse(s.expiresAt) > now);
+    db.sessions.push({
+      tokenHash: digest(token),
+      accountId,
+      at: new Date(now).toISOString(),
+      expiresAt: new Date(now + SESSION_TTL_MS).toISOString(),
+      ip: req.ip || "",
+      ua: String(req.get("user-agent") || "").slice(0, 160)
+    });
+    /* One account, many devices is fine; 40 is a sane ceiling. */
+    const mine = db.sessions.filter((s) => s.accountId === accountId);
+    if (mine.length > 40) {
+      const drop = new Set(mine.slice(0, mine.length - 40).map((s) => s.tokenHash));
+      db.sessions = db.sessions.filter((s) => !drop.has(s.tokenHash));
+    }
+  });
+  return token;
+}
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i;
+
+app.post("/api/auth/register", async (req, res) => {
+  const { name, email, password } = req.body || {};
+  const cleanName = isStr(name) ? name.trim().slice(0, 80) : "";
+  const cleanEmail = isStr(email) ? email.trim().toLowerCase().slice(0, 160) : "";
+  const pass = typeof password === "string" ? password : "";
+
+  if (cleanName.length < 2) return res.status(400).json({ error: "Enter your name." });
+  if (!EMAIL_RE.test(cleanEmail)) return res.status(400).json({ error: "That email looks off." });
+  if (pass.length < 8) return res.status(400).json({ error: "Password needs at least 8 characters." });
+  if (pass.length > 200) return res.status(400).json({ error: "Password is too long." });
+
+  if (store.data().accounts.some((a) => a.email === cleanEmail)) {
+    return res.status(409).json({ error: "An account with that email already exists." });
+  }
+
+  const salt = crypto.randomBytes(16).toString("hex");
+  const key = await hashPassword(pass, salt);
+
+  let account;
+  try {
+    account = await store.mutate((db) => {
+      /* Re-check inside the write lock: two registrations for the same address
+         can race between the read above and this commit. */
+      if (db.accounts.some((a) => a.email === cleanEmail)) {
+        throw Object.assign(new Error("duplicate"), { status: 409 });
+      }
+      const a = {
+        id: "ac_" + crypto.randomBytes(8).toString("hex"),
+        name: cleanName,
+        email: cleanEmail,
+        salt,
+        hash: key.toString("hex"),
+        scrypt: { ...SCRYPT },
+        createdAt: new Date().toISOString(),
+        lastLoginAt: null
+      };
+      db.accounts.push(a);
+      return a;
+    });
+  } catch (err) {
+    if (err.status === 409) return res.status(409).json({ error: "An account with that email already exists." });
+    throw err;
+  }
+
+  const token = await issueSession(account.id, req);
+  setSessionCookie(req, res, token, SESSION_TTL_MS);
+  res.status(201).json({ account: publicAccount(account) });
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  if (!loginAllowed(ip)) {
+    return res.status(429).json({ error: "Too many sign-in attempts. Wait fifteen minutes." });
+  }
+
+  const { email, password } = req.body || {};
+  const cleanEmail = isStr(email) ? email.trim().toLowerCase() : "";
+  const pass = typeof password === "string" ? password : "";
+  if (!cleanEmail || !pass) return res.status(400).json({ error: "Email and password are required." });
+
+  const account = store.data().accounts.find((a) => a.email === cleanEmail);
+
+  /* Always do the work. Answering faster for an unknown address turns the
+     login form into an account-existence oracle. */
+  const salt = account ? account.salt : "00".repeat(16);
+  const key = await hashPassword(pass, salt);
+  const expected = account ? Buffer.from(account.hash, "hex") : crypto.randomBytes(SCRYPT.keylen);
+  const ok = account !== undefined && key.length === expected.length && crypto.timingSafeEqual(key, expected);
+
+  if (!ok) return res.status(401).json({ error: "Email or password is wrong." });
+
+  await store.mutate((db) => {
+    const a = db.accounts.find((x) => x.id === account.id);
+    if (a) a.lastLoginAt = new Date().toISOString();
+  });
+
+  const token = await issueSession(account.id, req);
+  setSessionCookie(req, res, token, SESSION_TTL_MS);
+  res.json({ account: publicAccount(account) });
+});
+
+app.post("/api/auth/logout", async (req, res) => {
+  const token = readCookie(req, SESSION_COOKIE);
+  if (token) {
+    const h = digest(token);
+    await store.mutate((db) => {
+      db.sessions = db.sessions.filter((s) => s.tokenHash !== h);
+    });
+  }
+  setSessionCookie(req, res, "", 0);
+  res.json({ ok: true });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  res.json({ account: publicAccount(req.account) });
+});
+
+app.get("/api/account/orders", (req, res) => {
+  if (!req.account) return res.status(401).json({ error: "Sign in to see your orders." });
+  const orders = store
+    .data()
+    .orders.filter((o) => o.accountId === req.account.id)
+    .sort((a, b) => new Date(b.at) - new Date(a.at))
+    .slice(0, 50)
+    .map(publicOrder);
+  res.json({ orders });
+});
+
 function luhn(number) {
   const d = String(number).replace(/\D/g, "");
   if (d.length < 13 || d.length > 19) return false;
@@ -145,6 +359,20 @@ function checkoutAllowed(ip) {
   arr.push(now);
   checkoutHits.set(ip, arr);
   if (checkoutHits.size > 5000) checkoutHits.clear();
+  return true;
+}
+
+/* 12 sign-in attempts / 15 min / ip. Loose enough for a typo, tight enough
+   that an online guessing run is a waste of the attacker's afternoon. */
+const loginHits = new Map();
+function loginAllowed(ip) {
+  const now = Date.now();
+  const win = 15 * 60 * 1000;
+  const arr = (loginHits.get(ip) || []).filter((t) => now - t < win);
+  if (arr.length >= 12) { loginHits.set(ip, arr); return false; }
+  arr.push(now);
+  loginHits.set(ip, arr);
+  if (loginHits.size > 5000) loginHits.clear();
   return true;
 }
 
@@ -240,6 +468,7 @@ app.post("/api/products/:id/reviews", async (req, res) => {
     rating: stars,
     body: body.trim().slice(0, 600),
     at: new Date().toISOString(),
+    accountId: req.account ? req.account.id : null,
     ip: crypto.createHash("sha256").update(String(req.ip)).digest("hex").slice(0, 12)
   };
 
@@ -382,6 +611,7 @@ app.post("/api/orders", async (req, res) => {
         deliveryKobo: delivery,
         totalKobo: total,
         customer: { name, email, phone, address, city, state: region },
+        accountId: req.account ? req.account.id : null,
         ip,
         cardLast4: number.slice(-4),
         cardBrand: brand,

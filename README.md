@@ -55,6 +55,38 @@ at the bottom of `render.yaml` (sets `DATA_DIR=/var/data`).
 | `POST` | `/api/products/:id/reviews` | store a review, return the new aggregate |
 | `POST` | `/api/orders` | validate, re-price, decrement stock, record the order |
 | `GET` | `/api/orders/:id` | order lookup for the confirmation link |
+| `POST` | `/api/auth/register` | create an account, issue a session cookie |
+| `POST` | `/api/auth/login` | verify a password, issue a session cookie |
+| `POST` | `/api/auth/logout` | revoke the presented session |
+| `GET` | `/api/auth/me` | the signed-in account, or `null` |
+| `GET` | `/api/account/orders` | the signed-in account's own orders |
+
+### Accounts
+
+Guest checkout works exactly as before — the account layer only adds things.
+
+- **Passwords** are hashed with `scrypt` (`N=16384, r=8, p=1`, 64-byte key,
+  16-byte random salt). The parameters are stored with each hash so they can be
+  raised later without invalidating existing accounts.
+- **Sessions** are 32 random bytes in an `HttpOnly`, `SameSite=Lax` cookie,
+  `Secure` when served over TLS. The database stores only the SHA-256 digest,
+  so a leaked `db.json` cannot be replayed as a live login. 30-day expiry,
+  revoked on logout, pruned on every write.
+- **Login** runs the full scrypt derivation even for an unknown address, so the
+  response time cannot be used to enumerate accounts. Wrong email and wrong
+  password return the same 401.
+- **Throttle**: 12 sign-in attempts per 15 minutes per IP.
+- Orders and reviews placed while signed in carry `accountId`, which is what
+  `GET /api/account/orders` filters on. An order created as a guest has
+  `accountId: null` and belongs to nobody.
+
+```bash
+curl -c jar -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Ada Nwosu","email":"ada@example.com","password":"correct horse battery"}'
+
+curl -b jar http://localhost:8080/api/account/orders
+```
 
 ### Posting a review
 
